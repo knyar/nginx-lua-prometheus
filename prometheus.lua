@@ -611,6 +611,15 @@ function Prometheus.init(dict_name, options_or_prefix)
 
   self.initialized = true
 
+  if ngx.get_phase() == 'init' then
+    -- Load both key indexes once, in the master process. Workers inherit them
+    -- when they are forked, so after a reload each new worker only needs to
+    -- load keys added since then, instead of every worker scanning the whole
+    -- index at the same time.
+    self.key_index:sync()
+    self.histogram_key_index:sync()
+  end
+
   self:counter(self.error_metric_name, "Number of nginx-lua-prometheus errors")
   self.dict:set(self.error_metric_name, 0)
   local err = self.key_index:add(self.error_metric_name, ERR_MSG_LRU_EVICTION)
@@ -632,13 +641,13 @@ end
 
 -- Initialize the worker counter.
 --
--- You can call this function from the `init_worker_by_lua` if you are calling
--- Prometheus.init() from `init_by_lua`, but this is deprecated. Instead, just
--- call Prometheus.init() from `init_worker_by_lua_block` and pass sync_interval
--- as part of the `options` argument if you need.
+-- Call this from `init_worker_by_lua_block` if you are calling
+-- Prometheus.init() from `init_by_lua_block`. There is no need to call it if
+-- Prometheus.init() is called from `init_worker_by_lua_block`.
 --
 -- Args:
---   sync_interval: per-worker counter sync interval (in seconds).
+--   sync_interval: per-worker counter sync interval (in seconds). Defaults to
+--     the value passed to Prometheus.init().
 function Prometheus:init_worker(sync_interval)
   if ngx.get_phase() ~= 'init_worker' then
     error('Prometheus:init_worker can only be called in ' ..
@@ -650,7 +659,8 @@ function Prometheus:init_worker(sync_interval)
       'Instead, call Prometheus:init() in the init_worker_by_lua_block')
     return
   end
-  self.sync_interval = sync_interval or DEFAULT_SYNC_INTERVAL
+  self.sync_interval = sync_interval or self.sync_interval or
+    DEFAULT_SYNC_INTERVAL
   local counter_instance, err = resty_counter_lib.new(
       self.dict_name, self.sync_interval, self.error_metric_name)
   if err then

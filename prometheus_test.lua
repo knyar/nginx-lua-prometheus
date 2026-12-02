@@ -143,6 +143,36 @@ function TestPrometheus:testInit()
   luaunit.assertEquals(sample(self.p, "nginx_metric_errors_total"), 0)
   luaunit.assertEquals(ngx.logs, nil)
 end
+function TestPrometheus:testInitPhase()
+  self.counter2:inc(1, {"v2", "v1"})
+  self.hist2:observe(1, {"a", "b"})
+
+  -- init() in init_by_lua_block loads both key indexes in the master process.
+  local get_phase = ngx.get_phase
+  ngx.get_phase = function() return 'init' end
+  local p = worker_library().init('metrics', {sync_interval=3})
+  local counter = p:counter("metric2", "Metric 2", {"f2", "f1"})
+  local hist = p:histogram("l2", "Histogram 2", {"var", "site"})
+  ngx.get_phase = get_phase
+  luaunit.assertNil(p._counter)
+  luaunit.assertEquals(p.key_index.last,
+    self.dict:get("__ngx_prom__key_count"))
+  luaunit.assertEquals(p.histogram_key_index.last,
+    self.dict:get("__ngx_prom__histogram_v1_index_key_count"))
+  luaunit.assertNotNil(p.key_index.index['metric2{f2="v2",f1="v1"}'])
+  luaunit.assertNotNil(p.histogram_key_index.index['l2{var="a",site="b"}'])
+
+  -- init_worker() in init_worker_by_lua_block keeps the configured interval.
+  p:init_worker()
+  luaunit.assertEquals(p.sync_interval, 3)
+  counter:inc(2, {"v2", "v1"})
+  hist:observe(1, {"a", "b"})
+  p._counter:sync()
+  self.p._counter:sync()
+  luaunit.assertEquals(sample(p, 'metric2{f2="v2",f1="v1"}'), 3)
+  luaunit.assertEquals(sample(p, 'l2_count{var="a",site="b"}'), 2)
+  luaunit.assertEquals(ngx.logs, nil)
+end
 function TestPrometheus.testDuplicateInstanceWarning()
   local library = worker_library()
   library.init("metrics")

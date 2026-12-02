@@ -93,7 +93,9 @@ so they get set immediately before metrics are returned to the client.
 
 Initializes the module. This should be called once from the
 [init_worker_by_lua_block](https://github.com/openresty/lua-nginx-module#init_worker_by_lua_block)
-section of nginx configuration.
+section of nginx configuration. If you store a large number of metrics and
+reload nginx, call it from `init_by_lua_block` instead (see
+[Large number of metrics](#large-number-of-metrics)).
 
 * `dict_name` is the name of the nginx shared dictionary which will be used to
   store all metrics. Defaults to `prometheus_metrics` if not specified.
@@ -380,6 +382,41 @@ an error (for example, when `lua_shared_dict` becomes full). You might want
 to configure an alert on that metric.
 
 ## Caveats
+
+### Large number of metrics
+
+Each nginx worker keeps a local list of the metrics stored in the shared
+dictionary. When `init()` is called from `init_worker_by_lua_block`, every new
+worker loads the whole list when it starts. After an nginx reload all new
+workers do this at the same time, contending for the shared dictionary lock.
+New workers don't accept connections until `init_worker_by_lua_block` returns,
+and old workers wait for the same lock, so with tens of thousands of metrics
+and many workers a reload can delay requests by seconds.
+
+To avoid this, call `init()` and register metrics in `init_by_lua_block`, and
+call `prometheus:init_worker()` from `init_worker_by_lua_block`:
+
+```nginx
+init_by_lua_block {
+  prometheus = require("prometheus").init("prometheus_metrics")
+  metric_requests = prometheus:counter(
+    "nginx_http_requests_total", "Number of HTTP requests", {"host", "status"})
+}
+
+init_worker_by_lua_block {
+  prometheus:init_worker()
+}
+```
+
+The nginx master process then loads the list once per reload, and new workers
+inherit it, so each of them only needs to load metrics added since then.
+
+Deleting metrics has a similar cost: after any `del()` or `reset()` call, every
+worker reloads the whole list on its next sync (every `sync_interval`). With
+tens of thousands of metrics and many workers, frequent deletions can
+noticeably delay requests, so avoid calling `del()` or `reset()` for every
+request or on a short timer. This also applies to a metric deleted during a
+reload.
 
 ### Usage in stream module
 

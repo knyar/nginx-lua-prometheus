@@ -19,8 +19,21 @@ function SimpleDict:add(k, v)
   if k == "willnotfitk" or v == "willnotfitv" then
     forcible = true
   end
+  if self.dict and self.dict[k] ~= nil then
+    return false, "exists", false
+  end
   self:set(k, v)
   return true, nil, forcible  -- ok, err, forcible
+end
+-- Makes dict:add() fail after `max` calls, so that a test fails instead of
+-- looping forever.
+local function limit_adds(dict, max)
+  local adds = 0
+  dict.add = function(d, k, v)
+    adds = adds + 1
+    assert(adds <= max, "too many dict:add() calls")
+    return SimpleDict.add(d, k, v)
+  end
 end
 function SimpleDict:incr(k, v, init)
   local forcible = false
@@ -1274,6 +1287,82 @@ function TestKeyIndex:testSync()
   luaunit.assertEquals(keys[1], "key1")
   luaunit.assertEquals(keys[2], "key3")
   luaunit.assertEquals(self.last_deleted_key, "key2")
+end
+
+function TestKeyIndex:testKeyCountBehindOccupiedSlots()
+  -- Another worker stored key2 after flush_all() reset key_count.
+  self.dict:set("_prefix_key_count", 1)
+  self.dict:set("_prefix_key_1", "key1")
+  self.dict:set("_prefix_key_2", "key2")
+  limit_adds(self.dict, 10)
+  luaunit.assertNil(self.key_index:add("key3", "eviction_err"))
+  luaunit.assertEquals(self.key_index.index["key3"], 3)
+  luaunit.assertEquals(self.dict:get("_prefix_key_3"), "key3")
+  luaunit.assertEquals(self.dict:get("_prefix_key_count"), 3)
+end
+
+function TestKeyIndex:testKeyCountEvicted()
+  for i = 1, 100 do
+    self.dict:set("_prefix_key_" .. i, "key" .. i)
+  end
+  limit_adds(self.dict, 200)
+  luaunit.assertNil(self.key_index:add("new", "eviction_err"))
+  luaunit.assertEquals(self.key_index.index["new"], 101)
+  luaunit.assertEquals(self.dict:get("_prefix_key_count"), 101)
+
+  -- key_count is restored, so the next key goes straight to the next slot
+  limit_adds(self.dict, 1)
+  luaunit.assertNil(self.key_index:add("newer", "eviction_err"))
+  luaunit.assertEquals(self.key_index.index["newer"], 102)
+end
+
+function TestKeyIndex:testKeyStoredAboveKeyCount()
+  -- Another worker stored key3 after flush_all() reset key_count.
+  self.dict:set("_prefix_key_count", 2)
+  self.dict:set("_prefix_key_1", "key1")
+  self.dict:set("_prefix_key_2", "key2")
+  self.dict:set("_prefix_key_3", "key3")
+  limit_adds(self.dict, 10)
+  luaunit.assertNil(self.key_index:add("key3", "eviction_err"))
+  luaunit.assertEquals(self.key_index.index["key3"], 3)
+  luaunit.assertNil(self.dict:get("_prefix_key_4"))
+  luaunit.assertEquals(self.dict:get("_prefix_key_count"), 3)
+
+  -- other workers see key3 exactly once
+  local keys = require('prometheus_keys').new(self.dict, '_prefix_'):list()
+  table.sort(keys)
+  luaunit.assertEquals(keys, {"key1", "key2", "key3"})
+end
+
+function TestKeyIndex:testKeyCountRaiseEviction()
+  self.dict:set("_prefix_key_count", 1)
+  for i = 1, 3 do
+    self.dict:set("_prefix_key_" .. i, "key" .. i)
+  end
+  -- raising key_count by more than one evicts other items
+  self.dict.incr = function(d, k, v, init)
+    local value, err = SimpleDict.incr(d, k, v, init)
+    return value, err, v > 1
+  end
+  limit_adds(self.dict, 10)
+  local err = self.key_index:add("key4", "eviction_err")
+  luaunit.assertStrContains(err, "eviction_err")
+  luaunit.assertEquals(self.dict:get("_prefix_key_count"), 4)
+end
+
+function TestKeyIndex:testRemoveReusedSlot()
+  self.key_index:add({"old", "key2"}, "eviction_err")
+  -- slot 1 and key_count get evicted, then another worker reuses slot 1
+  self.dict:delete("_prefix_key_1")
+  self.dict:delete("_prefix_key_count")
+  local other = require('prometheus_keys').new(self.dict, '_prefix_')
+  luaunit.assertNil(other:add("new", "eviction_err"))
+  luaunit.assertEquals(self.dict:get("_prefix_key_1"), "new")
+
+  -- this worker still maps "old" to slot 1, which must stay intact
+  luaunit.assertNil(self.key_index:remove("old", "eviction_err"))
+  luaunit.assertEquals(self.dict:get("_prefix_key_1"), "new")
+  luaunit.assertNil(self.key_index.index["old"])
 end
 
 function TestPrometheus.testPrintfTable()

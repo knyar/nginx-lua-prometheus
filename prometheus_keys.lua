@@ -66,6 +66,19 @@ function KeyIndex:list()
   return copy
 end
 
+-- Makes sure that key_count covers slot `n`, given the current value of
+-- key_count. Only ever increments key_count, so that concurrent workers can't
+-- lower it.
+--
+-- Returns:
+--   true if the increment evicted other items from the dictionary.
+function KeyIndex:raise_key_count(n, count)
+  if count and count < n then
+    local _, _, forcible = self.dict:incr(self.key_count, n - count, 0)
+    return forcible
+  end
+end
+
 -- Atomically adds one or more keys to the index.
 --
 -- Args:
@@ -80,25 +93,38 @@ function KeyIndex:add(key_or_keys, err_msg_lru_eviction)
   end
 
   for _, key in pairs(keys) do
+    local N = 0
     while true do
-      local N = self:sync()
+      local count = self:sync()
       if self.index[key] ~= nil then
         -- key already exists, we can skip it
         break
       end
-      N = N+1
+      -- Step past occupied slots. key_count can lag behind them (after
+      -- flush_all() or if key_count gets evicted), so always retrying the slot
+      -- after key_count could loop forever.
+      N = math.max(N + 1, count + 1)
       local ok, err, forcible = self.dict:add(self.key_prefix .. N, key)
+      local stored = ok
       if ok then
-        local _, _, forcible2 = self.dict:incr(self.key_count, 1, 0)
+        local new_count, _, forcible2 = self.dict:incr(self.key_count, 1, 0)
+        local forcible3 = self:raise_key_count(N, new_count)
+        forcible = forcible or forcible2 or forcible3
+      elseif err ~= "exists" then
+        return "Unexpected error adding a key: " .. err
+      elseif self.dict:get(self.key_prefix .. N) == key then
+        -- Another worker has already stored this key above key_count.
+        stored = true
+        forcible = self:raise_key_count(N, self.dict:get(self.key_count) or 0)
+      end
+      if stored then
         self.keys[N] = key
         self.index[key] = N
-        if forcible or forcible2 then
+        if forcible then
           return (err_msg_lru_eviction .. "; key index: add key: idx=" ..
             self.key_prefix .. N .. ", key=" .. key)
         end
         break
-      elseif err ~= "exists" then
-        return "Unexpected error adding a key: " .. err
       end
     end
   end
@@ -113,7 +139,10 @@ function KeyIndex:remove(key, err_msg_lru_eviction)
   if i then
     self.index[key] = nil
     self.keys[i] = nil
-    self.dict:set(self.key_prefix .. i, nil)
+    -- If key_count was lost, add() may have reused this slot for another key.
+    if self.dict:get(self.key_prefix .. i) == key then
+      self.dict:set(self.key_prefix .. i, nil)
+    end
     self.deleted = self.deleted + 1
 
     -- increment delete_count to signal other workers that they should do a full sync
